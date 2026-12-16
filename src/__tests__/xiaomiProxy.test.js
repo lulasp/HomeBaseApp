@@ -80,6 +80,9 @@ describe('validate', () => {
     '/app/v2/homeroom/gethome_merged',
     '/app/appgateway/miot/appsceneservice/AppSceneService/GetSimpleSceneList',
     '/app/appgateway/miot/appsceneservice/AppSceneService/NewRunScene',
+    '/app/scene/list',
+    '/app/scene/edit',
+    '/app/scene/delete',
   ])('accepts %s', (path) => expect(validate({ ...VALID, path })).toBeNull());
 
   it.each([
@@ -88,6 +91,10 @@ describe('validate', () => {
     ['prototype key as region', { ...VALID, region: 'constructor' }],
     ['other Mi path', { ...VALID, path: '/app/user/get_user_device_data' }],
     ['other scene operation', { ...VALID, path: '/app/appgateway/miot/appsceneservice/AppSceneService/EditScene' }],
+    ['other timer-scene operation', { ...VALID, path: '/app/scene/get' }],
+    ['scene path without the /app prefix', { ...VALID, path: '/scene/edit' }],
+    ['suffix after a scene path', { ...VALID, path: '/app/scene/edit/1' }],
+    ['scene path traversal', { ...VALID, path: '/app/scene/list/../../user/get_user_coll' }],
     ['suffix after an allowed path', { ...VALID, path: '/app/v2/homeroom/gethome_merged/x' }],
     ['path traversal', { ...VALID, path: '/app/home/device_list/../../x' }],
     ['non-numeric did', { ...VALID, path: '/app/v2/home/rpc/abc' }],

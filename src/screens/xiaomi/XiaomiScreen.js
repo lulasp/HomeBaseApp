@@ -14,6 +14,8 @@ import { spacing, radius, type } from '../../theme/colors';
 import { useIsDesktop, DESKTOP_MAX_CONTENT } from '../../navigation/TabBar';
 import { getHouseholdWithPrivate, updateHouseholdXiaomiCreds } from '../../services/firestore';
 import { Rise, useEntranceReplay } from '../../components/Motion';
+import HeaterScheduleEditor from '../../components/HeaterScheduleEditor';
+import { supportsHeaterSchedule } from '../../utils/heaterSchedule';
 import {
   getCredentials, saveCredentials, hasCredentials, syncCredentialsFromHousehold,
   getDevices, getDeviceType, getFanSpec, getHeaterSpec, clampTargetTemp,
@@ -627,6 +629,14 @@ function HeaterControls({ device, state, onTogglePower, onStepTemp, onSetMode, o
         <>
           <View style={styles.divider} />
           <OffTimer minutes={state.countdown} onSet={onSetCountdown} colors={colors} />
+        </>
+      )}
+
+      {/* Daily on/off schedule (Xiaomi cloud timer), only for the supported model */}
+      {supportsHeaterSchedule(device) && (
+        <>
+          <View style={styles.divider} />
+          <HeaterScheduleEditor device={device} />
         </>
       )}
 
