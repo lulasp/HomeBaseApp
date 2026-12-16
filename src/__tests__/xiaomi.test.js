@@ -48,7 +48,7 @@ import {
   getHomes,
   getScenes,
   runScene,
-  getHeaterSchedule,
+  getHeaterSchedules,
   saveHeaterSchedule,
   setHeaterScheduleEnabled,
   deleteHeaterSchedule,
@@ -643,7 +643,7 @@ describe('parseResponse', () => {
 
 describe('heater schedule (Xiaomi timer scenes)', () => {
   const BASE = 'https://de.api.io.mi.com/app';
-  const SCHEDULE = { on: { hour: 7, minute: 30 }, off: { hour: 22, minute: 0 }, enabled: true };
+  const SCHEDULE = { on: { hour: 7, minute: 30 }, off: { hour: 22, minute: 0 }, days: [1, 2], enabled: true };
   const SETTING = buildTimerSetting(HEATER, { props: { on: [2, 1] } }, SCHEDULE);
   const OURS   = { us_id: '501', identify: HEATER.did, name: SCHEDULE_NAME, setting: SETTING };
   const OTHER  = { us_id: '502', identify: HEATER.did, name: 'Morning boost', setting: SETTING };
@@ -658,78 +658,74 @@ describe('heater schedule (Xiaomi timer scenes)', () => {
   const calls = () => global.fetch.mock.calls.map(decodeCall);
   const callsTo = (suffix) => calls().filter(c => c.url.endsWith(suffix));
 
-  describe('getHeaterSchedule', () => {
-    it('lists timer scenes for the device (identify + st_id 8) on /app/scene/list', async () => {
+  describe('getHeaterSchedules', () => {
+    it('lists timer scenes for the device (did + identify + st_id 8) on /app/scene/list', async () => {
       mockScenes([]);
-      await getHeaterSchedule(HEATER);
+      await getHeaterSchedules(HEATER);
       const { url, data } = lastRequest();
       expect(url).toBe(`${BASE}/scene/list`);
-      expect(data).toEqual({ identify: HEATER.did, st_id: 8 });
+      expect(data).toEqual({ did: HEATER.did, identify: HEATER.did, st_id: 8 });
     });
 
-    it('returns null when we have no scene', async () => {
+    it('returns [] when we have no scene', async () => {
       mockScenes([OTHER]);
-      expect(await getHeaterSchedule(HEATER)).toBeNull();
+      expect(await getHeaterSchedules(HEATER)).toEqual([]);
     });
 
-    it('returns our scene and ignores other timers', async () => {
-      mockScenes([OTHER, OURS]);
-      expect(await getHeaterSchedule(HEATER)).toEqual({ usId: '501', schedule: SCHEDULE, custom: false });
+    it('returns all our scenes and ignores other timers', async () => {
+      mockScenes([OTHER, OURS, { ...OURS, us_id: '503' }]);
+      expect(await getHeaterSchedules(HEATER)).toEqual([
+        { usId: '501', schedule: SCHEDULE, custom: false },
+        { usId: '503', schedule: SCHEDULE, custom: false },
+      ]);
     });
 
     it('flags a scene edited in Mi Home into something we cannot represent', async () => {
-      mockScenes([{ ...OURS, setting: { ...SETTING, on_time: '30 7 * * 1-5' } }]);
-      expect(await getHeaterSchedule(HEATER)).toEqual({ usId: '501', schedule: null, custom: true });
+      mockScenes([{ ...OURS, setting: { ...SETTING, on_time: '30 7 21 3 *' } }]);
+      expect(await getHeaterSchedules(HEATER)).toEqual([{ usId: '501', schedule: null, custom: true }]);
     });
 
     it('rejects other models without calling the cloud', async () => {
-      await expect(getHeaterSchedule(UNKNOWN_HEATER)).rejects.toThrow('UNSUPPORTED');
+      await expect(getHeaterSchedules(UNKNOWN_HEATER)).rejects.toThrow('UNSUPPORTED');
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
     it('surfaces Mi errors', async () => {
       global.fetch.mockResolvedValueOnce(jsonResponse({ code: -8, message: 'auth err' }));
-      await expect(getHeaterSchedule(HEATER)).rejects.toThrow('auth err');
+      await expect(getHeaterSchedules(HEATER)).rejects.toThrow('auth err');
     });
   });
 
   describe('saveHeaterSchedule', () => {
-    it('creates when none exists: edit without us_id', async () => {
-      mockScenes([OTHER]);
+    it('creates without us_id, leaving existing schedules alone', async () => {
+      mockScenes([OTHER, OURS]);
       const out = await saveHeaterSchedule(HEATER, SCHEDULE);
-      const edits = callsTo('/scene/edit');
-      expect(edits).toHaveLength(1);
-      expect(edits[0].url).toBe(`${BASE}/scene/edit`);
-      expect(edits[0].data).toEqual({
+      expect(calls()).toHaveLength(1);
+      const [edit] = callsTo('/scene/edit');
+      expect(edit.url).toBe(`${BASE}/scene/edit`);
+      expect(edit.data).toEqual({
         identify: HEATER.did, name: SCHEDULE_NAME, st_id: 8, setting: SETTING, authed: [HEATER.did],
       });
-      expect(edits[0].data).not.toHaveProperty('us_id');
       expect(out).toEqual({ usId: '999' });
     });
 
-    it('updates our existing scene by us_id and never touches others', async () => {
+    it('updates the given scene', async () => {
       mockScenes([OTHER, OURS]);
-      const out = await saveHeaterSchedule(HEATER, { ...SCHEDULE, on: { hour: 6, minute: 0 } });
+      const next = { ...SCHEDULE, on: { hour: 6, minute: 0 } };
+      const out = await saveHeaterSchedule(HEATER, next, '501');
       const edits = callsTo('/scene/edit');
       expect(edits).toHaveLength(1);
       expect(edits[0].data.us_id).toBe('501');
-      expect(edits[0].data.setting.on_time).toBe('0 6 * * *');
-      expect(callsTo('/scene/delete')).toHaveLength(0);
+      expect(edits[0].data.setting).toEqual(buildTimerSetting(HEATER, { props: { on: [2, 1] } }, next));
       expect(out).toEqual({ usId: '501' });
     });
 
-    it('is idempotent: saving twice never creates a second scene when the first exists', async () => {
-      mockScenes([OURS]);
-      await saveHeaterSchedule(HEATER, SCHEDULE);
-      await saveHeaterSchedule(HEATER, SCHEDULE);
-      expect(callsTo('/scene/edit').map(c => c.data.us_id)).toEqual(['501', '501']);
-    });
-
-    it('removes duplicate scenes of ours only', async () => {
-      mockScenes([OURS, OTHER, { ...OURS, us_id: '503' }]);
-      await saveHeaterSchedule(HEATER, SCHEDULE);
-      expect(callsTo('/scene/edit')[0].data.us_id).toBe('501');
-      expect(callsTo('/scene/delete').map(c => c.data)).toEqual([{ identify: HEATER.did, us_id: '503' }]);
+    it("refuses to edit a scene that isn't ours or is gone", async () => {
+      mockScenes([OTHER, OURS]);
+      for (const id of ['502', '777']) {
+        await expect(saveHeaterSchedule(HEATER, SCHEDULE, id)).rejects.toThrow('SCHEDULE_NOT_FOUND');
+      }
+      expect(callsTo('/scene/edit')).toHaveLength(0);
     });
 
     it('rejects invalid clocks and other models before any request', async () => {
@@ -740,7 +736,7 @@ describe('heater schedule (Xiaomi timer scenes)', () => {
 
     it('does not write when the list call fails', async () => {
       global.fetch.mockResolvedValueOnce(jsonResponse({ code: -8, message: 'auth err' }));
-      await expect(saveHeaterSchedule(HEATER, SCHEDULE)).rejects.toThrow('auth err');
+      await expect(saveHeaterSchedule(HEATER, SCHEDULE, '501')).rejects.toThrow('auth err');
       expect(global.fetch).toHaveBeenCalledTimes(1);
     });
   });
@@ -749,7 +745,7 @@ describe('heater schedule (Xiaomi timer scenes)', () => {
     it('flips enable_timer on our scene and keeps everything else in its setting', async () => {
       const custom = { ...SETTING, on_time: '30 7 * * 1-5', extra: 'keep' };
       mockScenes([OTHER, { ...OURS, setting: custom }]);
-      await setHeaterScheduleEnabled(HEATER, false);
+      await setHeaterScheduleEnabled(HEATER, '501', false);
       const [edit] = callsTo('/scene/edit');
       expect(edit.data.us_id).toBe('501');
       expect(edit.data.setting).toEqual({ ...custom, enable_timer: '0' });
@@ -758,43 +754,51 @@ describe('heater schedule (Xiaomi timer scenes)', () => {
 
     it('is a no-op when already in that state', async () => {
       mockScenes([OURS]);
-      await setHeaterScheduleEnabled(HEATER, true);
+      await setHeaterScheduleEnabled(HEATER, '501', true);
       expect(callsTo('/scene/edit')).toHaveLength(0);
     });
 
     it('throws SCHEDULE_NOT_FOUND when we have no scene', async () => {
       mockScenes([OTHER]);
-      await expect(setHeaterScheduleEnabled(HEATER, false)).rejects.toThrow('SCHEDULE_NOT_FOUND');
+      await expect(setHeaterScheduleEnabled(HEATER, '501', false)).rejects.toThrow('SCHEDULE_NOT_FOUND');
       expect(callsTo('/scene/edit')).toHaveLength(0);
     });
   });
 
   describe('deleteHeaterSchedule', () => {
-    it('deletes only our scene via /scene/delete { identify, us_id }', async () => {
-      mockScenes([OTHER, OURS]);
-      expect(await deleteHeaterSchedule(HEATER)).toBe(1);
+    it('deletes only the given scene via /scene/delete { identify, us_id }', async () => {
+      mockScenes([OTHER, OURS, { ...OURS, us_id: '503' }]);
+      await deleteHeaterSchedule(HEATER, '501');
       const dels = callsTo('/scene/delete');
       expect(dels).toHaveLength(1);
       expect(dels[0].url).toBe(`${BASE}/scene/delete`);
       expect(dels[0].data).toEqual({ identify: HEATER.did, us_id: '501' });
     });
 
-    it('is idempotent: nothing to delete means no delete call', async () => {
-      mockScenes([OTHER]);
-      expect(await deleteHeaterSchedule(HEATER)).toBe(0);
+    it("never deletes a scene that isn't ours, is gone, or lacks our device identity", async () => {
+      mockScenes([OTHER, { us_id: '501', name: SCHEDULE_NAME, setting: SETTING }]);
+      for (const id of ['501', '502', '777']) await deleteHeaterSchedule(HEATER, id);
       expect(callsTo('/scene/delete')).toHaveLength(0);
     });
 
-    it('does not delete a same-named scene without a matching device identity', async () => {
-      mockScenes([{ us_id: '501', name: SCHEDULE_NAME, setting: SETTING }]);
-      expect(await deleteHeaterSchedule(HEATER)).toBe(0);
-      expect(callsTo('/scene/delete')).toHaveLength(0);
+    // Mi Cloud answers the delete with code 0 but no result.
+    const mockDelete = (removes) => {
+      let rows = [OURS];
+      global.fetch.mockImplementation((url) => {
+        if (url.endsWith('/scene/list')) return Promise.resolve(jsonResponse({ code: 0, result: { list: rows } }));
+        if (removes) rows = [];
+        return Promise.resolve(jsonResponse({ code: 0 }));
+      });
+    };
+
+    it('treats a delete without a result as success when the scene is gone', async () => {
+      mockDelete(true);
+      await expect(deleteHeaterSchedule(HEATER, '501')).resolves.toBeUndefined();
     });
 
-    it('never deletes when the list is empty or junk', async () => {
-      global.fetch.mockResolvedValue(jsonResponse({ code: 0, result: {} }));
-      expect(await deleteHeaterSchedule(HEATER)).toBe(0);
-      expect(callsTo('/scene/delete')).toHaveLength(0);
+    it('still fails when the scene is not gone', async () => {
+      mockDelete(false);
+      await expect(deleteHeaterSchedule(HEATER, '501')).rejects.toThrow('no result');
     });
   });
 });

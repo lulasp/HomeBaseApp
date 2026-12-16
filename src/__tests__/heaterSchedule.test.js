@@ -6,8 +6,10 @@ import {
   formatClock,
   clockToDate,
   dateToClock,
-  clockToCron,
-  cronToClock,
+  ALL_DAYS,
+  toCron,
+  fromCron,
+  isOvernight,
   buildTimerSetting,
   parseTimerSetting,
   buildEditPayload,
@@ -17,7 +19,12 @@ import {
 
 const DEVICE = { did: '582750941', model: HEATER_SCHEDULE_MODEL };
 const SPEC = { props: { on: [2, 1] } };
-const SCHEDULE = { on: { hour: 7, minute: 30 }, off: { hour: 22, minute: 5 }, enabled: true };
+const SCHEDULE = { on: { hour: 7, minute: 30 }, off: { hour: 22, minute: 5 }, days: ALL_DAYS, enabled: true };
+
+// Minutes as Date#getTimezoneOffset reports them: Lisbon winter 0, summer -60, Beijing -480, New York 300.
+const setZone = (offset) => jest.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(offset);
+beforeEach(() => { setZone(0); });
+afterEach(() => { jest.restoreAllMocks(); });
 
 describe('supportsHeaterSchedule', () => {
   it('is true only for leshow.heater.nfj3lx', () => {
@@ -66,35 +73,90 @@ describe('clockToDate / dateToClock (picker bridge)', () => {
   });
 });
 
-describe('clockToCron / cronToClock', () => {
-  it('writes a plain daily 5-field crontab with NO timezone shift', () => {
-    expect(clockToCron({ hour: 7, minute: 30 })).toBe('30 7 * * *');
-    expect(clockToCron({ hour: 0, minute: 0 })).toBe('0 0 * * *');
-    expect(clockToCron({ hour: 23, minute: 59 })).toBe('59 23 * * *');
+describe('toCron / fromCron', () => {
+  const at = (hour, minute = 0) => ({ hour, minute });
+
+  it('writes Beijing time (19:37 in Lisbon was stored unshifted and ran at 11:37)', () => {
+    expect(toCron(at(11, 37), ALL_DAYS)).toBe('37 19 * * *');
+    expect(toCron(at(19, 37), ALL_DAYS)).toBe('37 3 * * *');
+    expect(fromCron('37 19 * * *')).toEqual({ clock: at(11, 37), days: ALL_DAYS });
   });
-  it('throws on an invalid clock', () => {
-    expect(() => clockToCron({ hour: 24, minute: 0 })).toThrow('INVALID_CLOCK');
-    expect(() => clockToCron({ hour: 1, minute: 60 })).toThrow('INVALID_CLOCK');
-    expect(() => clockToCron(null)).toThrow('INVALID_CLOCK');
-    expect(() => clockToCron({ hour: 1.5, minute: 0 })).toThrow('INVALID_CLOCK');
+  it('follows the local offset', () => {
+    setZone(-60);
+    expect(toCron(at(9), [1])).toBe('0 16 * * 1');
+    setZone(-480);
+    expect(toCron(at(9), [1])).toBe('0 9 * * 1');
+    setZone(-330);   // India, half-hour zone
+    expect(toCron(at(9), [1])).toBe('30 11 * * 1');
   });
-  it('reads daily crontabs, including the explicit all-weekdays form', () => {
-    expect(cronToClock('30 7 * * *')).toEqual({ hour: 7, minute: 30 });
-    expect(cronToClock(' 5 22 * * * ')).toEqual({ hour: 22, minute: 5 });
-    expect(cronToClock('39 14 * * 0,1,2,3,4,5,6')).toEqual({ hour: 14, minute: 39 });
-    expect(cronToClock('39 14 * * 6,5,4,3,2,1,0')).toEqual({ hour: 14, minute: 39 });
+  it('moves the weekday when the shift crosses midnight', () => {
+    expect(toCron(at(15, 59), [1])).toBe('59 23 * * 1');
+    expect(toCron(at(16), [1])).toBe('0 0 * * 2');
+    expect(toCron(at(20), [6])).toBe('0 4 * * 0');
+    expect(fromCron('0 4 * * 0')).toEqual({ clock: at(20), days: [6] });
+    setZone(-600);   // east of Beijing: previous day
+    expect(toCron(at(1), [0])).toBe('0 23 * * 6');
   });
-  it('rejects anything that is not a plain daily crontab', () => {
-    for (const v of [
-      '30 7 * * 1-5', '30 7 * * 1,2', '30 7 21 3 *', '30 7 * 3 *', '0 50 11 5 1 * 2020',
-      '60 7 * * *', '30 24 * * *', '*/5 7 * * *', '30 7 * *', '', null, undefined, 7,
-    ]) {
-      expect(cronToClock(v)).toBeNull();
+  it.each([0, -60, -480, -330, -600, 300])('round-trips at offset %i', (offset) => {
+    setZone(offset);
+    for (let h = 0; h < 24; h++) {
+      for (const days of [ALL_DAYS, [0], [6], [1, 2, 3, 4, 5]]) {
+        expect(fromCron(toCron(at(h, 7), days))).toEqual({ clock: at(h, 7), days });
+      }
     }
   });
-  it('round-trips', () => {
-    const c = { hour: 13, minute: 7 };
-    expect(cronToClock(clockToCron(c))).toEqual(c);
+  it('throws on invalid clocks and days', () => {
+    for (const c of [at(24), at(1, 60), at(1.5), null]) expect(() => toCron(c, ALL_DAYS)).toThrow('INVALID_CLOCK');
+    for (const d of [[], [7], [-1], null, undefined]) expect(() => toCron(at(1), d)).toThrow('INVALID_DAYS');
+  });
+  it('reads weekday lists, ranges and 7 as Sunday', () => {
+    expect(fromCron(' 5 10 * * 0,1,2,3,4,5,6 ').days).toEqual(ALL_DAYS);
+    expect(fromCron('5 10 * * 5,1,3').days).toEqual([1, 3, 5]);
+    expect(fromCron('5 10 * * 1-5').days).toEqual([1, 2, 3, 4, 5]);
+    expect(fromCron('5 10 * * 6-7').days).toEqual([0, 6]);
+  });
+  it('rejects anything else', () => {
+    for (const v of [
+      '30 7 21 3 *', '30 7 * 3 *', '0 50 11 5 1 * 2020', '60 7 * * *', '30 24 * * *', '*/5 7 * * *',
+      '30 7 * *', '30 7 * * 8', '30 7 * * 5-1', '30 7 * * 1,', '', null, undefined, 7,
+    ]) {
+      expect(fromCron(v)).toBeNull();
+    }
+  });
+});
+
+describe('isOvernight', () => {
+  it('is true when off is not after on', () => {
+    expect(isOvernight({ on: { hour: 22, minute: 0 }, off: { hour: 7, minute: 0 } })).toBe(true);
+    expect(isOvernight({ on: { hour: 7, minute: 0 }, off: { hour: 22, minute: 0 } })).toBe(false);
+  });
+});
+
+describe('weekday schedules', () => {
+  const roundTrip = (schedule) => parseTimerSetting(buildTimerSetting(DEVICE, SPEC, schedule));
+  const monday = { on: { hour: 9, minute: 0 }, off: { hour: 12, minute: 0 }, days: [1], enabled: true };
+
+  it('keeps the days on both halves', () => {
+    const s = buildTimerSetting(DEVICE, SPEC, monday);
+    expect([s.on_time, s.off_time]).toEqual(['0 17 * * 1', '0 20 * * 1']);
+    expect(roundTrip(monday)).toEqual(monday);
+  });
+  it('handles only the off time crossing Beijing midnight', () => {
+    const late = { ...monday, off: { hour: 22, minute: 0 } };
+    expect(buildTimerSetting(DEVICE, SPEC, late).off_time).toBe('0 6 * * 2');
+    expect(roundTrip(late)).toEqual(late);
+  });
+  it('turns off the next local day when overnight', () => {
+    setZone(-480);
+    const night = { ...monday, on: { hour: 22, minute: 0 }, off: { hour: 7, minute: 0 }, days: [6] };
+    expect(buildTimerSetting(DEVICE, SPEC, night)).toMatchObject({ on_time: '0 22 * * 6', off_time: '0 7 * * 0' });
+    expect(roundTrip(night)).toEqual(night);
+  });
+  it('returns null when on and off are on unrelated days', () => {
+    expect(parseTimerSetting({ ...buildTimerSetting(DEVICE, SPEC, monday), off_time: '0 20 * * 4' })).toBeNull();
+  });
+  it('rejects an empty day list', () => {
+    expect(() => buildTimerSetting(DEVICE, SPEC, { ...monday, days: [] })).toThrow('INVALID_DAYS');
   });
 });
 
@@ -104,8 +166,8 @@ describe('buildTimerSetting', () => {
       enable_timer: '1',
       enable_timer_on: '1',
       enable_timer_off: '1',
-      on_time: '30 7 * * *',
-      off_time: '5 22 * * *',
+      on_time: '30 15 * * *',
+      off_time: '5 6 * * *',
       on_method: 'set_properties',
       on_param: [{ did: DEVICE.did, siid: 2, piid: 1, value: true }],
       off_method: 'set_properties',
@@ -121,8 +183,8 @@ describe('buildTimerSetting', () => {
   it('disabled schedule keeps the times but clears enable_timer', () => {
     const s = buildTimerSetting(DEVICE, SPEC, { ...SCHEDULE, enabled: false });
     expect(s.enable_timer).toBe('0');
-    expect(s.on_time).toBe('30 7 * * *');
-    expect(s.off_time).toBe('5 22 * * *');
+    expect(s.on_time).toBe('30 15 * * *');
+    expect(s.off_time).toBe('5 6 * * *');
   });
   it('throws UNSUPPORTED when the spec has no power prop', () => {
     expect(() => buildTimerSetting(DEVICE, { props: {} }, SCHEDULE)).toThrow('UNSUPPORTED');
@@ -151,8 +213,8 @@ describe('parseTimerSetting', () => {
   it('accepts a JSON-string setting', () => {
     expect(parseTimerSetting(JSON.stringify(built()))).toEqual(SCHEDULE);
   });
-  it('returns null for non-daily or countdown timers, or missing halves', () => {
-    expect(parseTimerSetting({ ...built(), on_time: '30 7 * * 1-5' })).toBeNull();
+  it('returns null for one-off or countdown timers, or missing halves', () => {
+    expect(parseTimerSetting({ ...built(), on_time: '30 7 21 3 *' })).toBeNull();
     expect(parseTimerSetting({ ...built(), timer_type: '1' })).toBeNull();
     expect(parseTimerSetting({ ...built(), off_time: undefined })).toBeNull();
     expect(parseTimerSetting({ ...built(), enable_timer_on: '0' })).toBeNull();
