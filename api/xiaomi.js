@@ -24,6 +24,8 @@ const PATH_RE = new RegExp('^/app(' + [
   '/v2/home/rpc/\\d{1,20}',
   '/v2/homeroom/gethome_merged',
   '/appgateway/miot/appsceneservice/AppSceneService/(GetSimpleSceneList|NewRunScene)',
+  // Device timer scenes (heater schedule): NewXmPluginSDK loadTimerScenes/editTimerScene/delScene.
+  '/scene/(list|edit|delete)',
 ].join('|') + ')$');
 const USER_ID_RE = /^\d{1,20}$/;
 // Cookie-safe token chars; rejects ';' and whitespace so it can't inject cookies.

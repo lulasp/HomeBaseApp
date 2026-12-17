@@ -1,6 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import { auth } from '../config/firebase';
+import {
+  supportsHeaterSchedule, buildEditPayload, findManagedScenes, parseTimerSetting,
+  SCHEDULE_NAME, TIMER_SCENE_TEMPLATE_ID,
+} from '../utils/heaterSchedule';
 
 const REGIONS = {
   cn: 'api.io.mi.com',
@@ -510,4 +514,77 @@ export function getVacuumState(device) {
   const spec = getVacuumSpec(device.model);
   const partIds = Object.values(spec.parts).flatMap(p => [p.life, p.hoursLeft].filter(Boolean));
   return getSpecProps(device, spec, partIds);
+}
+
+// ── Heater schedule (native Xiaomi timer scene) ───────────────────────────────
+// On/off timers stored in the Mi cloud (st_id 8) so every phone on the account sees them and
+// the heater itself runs them. One scene per schedule, so days can have different times. We only
+// ever touch scenes named SCHEDULE_NAME; the device's other timers are left alone. Endpoints and
+// bodies mirror XmPluginHostApi loadTimerScenes / editTimerScene / delScene.
+
+function assertScheduleSupported(device) {
+  if (!supportsHeaterSchedule(device)) throw new Error(`UNSUPPORTED: schedule on ${device?.model}`);
+}
+
+async function listManagedScenes(device) {
+  // did is required: without it Mi Cloud answers {} even when timers exist.
+  const result = await miRequest('/scene/list', { did: device.did, identify: device.did, st_id: TIMER_SCENE_TEMPLATE_ID });
+  return findManagedScenes(result, device);
+}
+
+async function findManagedScene(device, usId) {
+  const scene = (await listManagedScenes(device)).find(s => s.usId === String(usId));
+  if (!scene) throw new Error('SCHEDULE_NOT_FOUND');
+  return scene;
+}
+
+// Our schedules: [{ usId, schedule, custom }].
+// custom = the scene was edited into something this app can't show (schedule is null).
+export async function getHeaterSchedules(device) {
+  assertScheduleSupported(device);
+  return (await listManagedScenes(device)).map(({ usId, setting }) => {
+    const schedule = parseTimerSetting(setting);
+    return { usId, schedule, custom: schedule === null };
+  });
+}
+
+// Creates a schedule, or updates ours when usId is given.
+// schedule: { on, off, days, enabled } with local { hour, minute } clocks and 0-6 (Sunday = 0) days.
+export async function saveHeaterSchedule(device, schedule, usId = null) {
+  assertScheduleSupported(device);
+  // Validate before any network call.
+  const payload = buildEditPayload(device, getHeaterSpec(device.model), schedule, usId);
+  if (usId != null) await findManagedScene(device, usId);
+  const result = await miRequest('/scene/edit', payload);
+  return { usId: usId ?? (result?.us_id != null ? String(result.us_id) : null) };
+}
+
+// Enable/disable without touching the times. Keeps the rest of the stored setting as is.
+export async function setHeaterScheduleEnabled(device, usId, enabled) {
+  assertScheduleSupported(device);
+  const scene = await findManagedScene(device, usId);
+  const setting = scene.setting ?? {};
+  const isOn = [true, 1, '1', 'true'].includes(setting.enable_timer);
+  if (isOn === !!enabled) return;
+  await miRequest('/scene/edit', {
+    us_id: scene.usId,
+    identify: device.did,
+    name: SCHEDULE_NAME,
+    st_id: TIMER_SCENE_TEMPLATE_ID,
+    setting: { ...setting, enable_timer: enabled ? '1' : '0' },
+    authed: [device.did],
+  });
+}
+
+// Removes one of our schedules. Already gone counts as success.
+export async function deleteHeaterSchedule(device, usId) {
+  assertScheduleSupported(device);
+  const exists = async () => (await listManagedScenes(device)).some(s => s.usId === String(usId));
+  if (!(await exists())) return;
+  try {
+    await miRequest('/scene/delete', { identify: device.did, us_id: String(usId) });
+  } catch (e) {
+    // Mi Cloud may answer a successful delete without a result, which miRequest rejects.
+    if (await exists()) throw e;
+  }
 }
